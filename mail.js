@@ -25,15 +25,38 @@ const DATABASE_URL = process.env.DATABASE_URL;
 // Overridable so the suite can point at a local stand-in instead of the real API.
 const RESEND_API = process.env.RESEND_API_BASE || 'https://api.resend.com';
 
-// Who may read this mailbox. Comma-separated Shopify customer ids. Unset means
-// nobody — failing closed, because the alternative is serving someone's inbox
-// to whoever is logged in.
-const MAIL_OWNERS = (process.env.MAIL_OWNER_CUSTOMER_IDS || '')
-  .split(',')
-  .map(s => s.trim())
-  .filter(Boolean);
-
+// Each person has their own address. MAIL_ACCOUNTS maps a Shopify customer id
+// to it, as "id:address" pairs separated by commas:
+//
+//   9379481780456:mphosauli@naleaxoxo.com,9281086652648:thandi@naleaxoxo.com
+//
+// Nobody who is not in that map gets in. Unset means nobody at all — failing
+// closed, because the alternative is serving someone's mail to whoever is
+// logged in. MAIL_OWNER_CUSTOMER_IDS is still honoured for anyone set up
+// before addresses were per-person: those ids share MAIL_FROM's address.
 const MAIL_FROM = process.env.MAIL_FROM || 'Nalèa XoXo <mphosauli@naleaxoxo.com>';
+
+function bareAddress(value) {
+  const m = String(value || '').match(/<([^>]+)>/);
+  return (m ? m[1] : String(value || '')).trim().toLowerCase();
+}
+
+const MAIL_ACCOUNTS = (() => {
+  const map = new Map();
+  for (const pair of String(process.env.MAIL_ACCOUNTS || '').split(',')) {
+    const at = pair.indexOf(':');
+    if (at < 1) continue;
+    const id = pair.slice(0, at).trim();
+    const address = bareAddress(pair.slice(at + 1));
+    if (id && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) map.set(id, address);
+  }
+  // Anyone listed the old way keeps working, on the shared address.
+  for (const id of String(process.env.MAIL_OWNER_CUSTOMER_IDS || '').split(',')) {
+    const trimmed = id.trim();
+    if (trimmed && !map.has(trimmed)) map.set(trimmed, bareAddress(MAIL_FROM));
+  }
+  return map;
+})();
 
 const FOLDERS = new Set(['inbox', 'sent', 'drafts', 'spam', 'trash', 'archive']);
 
@@ -144,9 +167,10 @@ function previewOf(text, html) {
   return src.replace(/\s+/g, ' ').trim().slice(0, 200);
 }
 
-function isOwner(req) {
+// The address belonging to whoever is signed in, or null if they have none.
+function accountFor(req) {
   const id = String(req.query.logged_in_customer_id || '');
-  return Boolean(id) && MAIL_OWNERS.includes(id);
+  return (id && MAIL_ACCOUNTS.get(id)) || null;
 }
 
 function mountMail({ app, verifyProxySignature, noStore }) {
@@ -163,7 +187,8 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       res.status(401).json({ error: 'Unauthorized' });
       return false;
     }
-    if (!isOwner(req)) {
+    const account = accountFor(req);
+    if (!account) {
       res.status(403).json({ error: 'Forbidden' });
       return false;
     }
@@ -171,6 +196,8 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       res.status(503).json({ error: 'Mail storage is not configured' });
       return false;
     }
+    // Everything downstream works from this, never from the request.
+    req.mailAccount = account;
     return true;
   }
 
@@ -253,6 +280,12 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     // every clause appends its own value as it adds its own $n.
     const params = [];
     const clauses = [];
+
+    // Only this person's own mail: what was sent to their address, and what
+    // they sent from it. Someone else's post is not theirs to read.
+    params.push(req.mailAccount);
+    clauses.push(`(LOWER(to_email) = $${params.length} OR LOWER(from_email) = $${params.length})`);
+
     if (req.query.folder !== 'all') {
       params.push(folder);
       clauses.push(`folder = $${params.length}`);
@@ -288,7 +321,10 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       const { rows } = await db().query(
         `SELECT folder, COUNT(*)::int AS total,
                 COUNT(*) FILTER (WHERE NOT is_read)::int AS unread
-           FROM mail_messages GROUP BY folder`
+           FROM mail_messages
+          WHERE LOWER(to_email) = $1 OR LOWER(from_email) = $1
+          GROUP BY folder`,
+        [req.mailAccount]
       );
       const counts = {};
       for (const r of rows) counts[r.folder] = { total: r.total, unread: r.unread };
@@ -307,24 +343,33 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
 
     try {
-      const { rows } = await db().query('SELECT * FROM mail_messages WHERE id = $1', [id]);
+      const { rows } = await db().query(
+        `SELECT * FROM mail_messages
+          WHERE id = $1 AND (LOWER(to_email) = $2 OR LOWER(from_email) = $2)`,
+        [id, req.mailAccount]
+      );
+      // Someone else's message is not merely hidden, it does not exist here.
       if (!rows.length) return res.status(404).json({ error: 'Not found' });
       const message = rows[0];
 
       const thread = await db().query(
         `SELECT id, from_name, from_email, subject, body_text, body_html, folder, received_at
            FROM mail_messages
-          WHERE thread_key = $1
+          WHERE thread_key = $1 AND (LOWER(to_email) = $2 OR LOWER(from_email) = $2)
           ORDER BY received_at ASC
           LIMIT 50`,
-        [message.thread_key]
+        [message.thread_key, req.mailAccount]
       );
 
       // Reading is marked only when the caller says someone actually opened
       // it. The inbox screen loads every message up front to draw its list,
       // and that must not quietly mark the whole mailbox read.
       if (req.query.read === '1') {
-        await db().query('UPDATE mail_messages SET is_read = TRUE WHERE id = $1', [id]);
+        await db().query(
+          `UPDATE mail_messages SET is_read = TRUE
+            WHERE id = $1 AND (LOWER(to_email) = $2 OR LOWER(from_email) = $2)`,
+          [id, req.mailAccount]
+        );
         message.is_read = true;
       }
 
@@ -353,7 +398,13 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     if (!sets.length) return res.status(400).json({ error: 'Nothing to change' });
 
     try {
-      await db().query(`UPDATE mail_messages SET ${sets.join(', ')} WHERE id = $1`, params);
+      params.push(req.mailAccount);
+      const { rowCount } = await db().query(
+        `UPDATE mail_messages SET ${sets.join(', ')}
+          WHERE id = $1 AND (LOWER(to_email) = $%d OR LOWER(from_email) = $%d)`.replace(/\$%d/g, '$' + params.length),
+        params
+      );
+      if (!rowCount) return res.status(404).json({ error: 'Not found' });
       return res.json({ success: true });
     } catch (err) {
       console.error('mail: flags failed —', err.message);
@@ -371,7 +422,11 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     if (!FOLDERS.has(folder)) return res.status(400).json({ error: 'Unknown folder' });
 
     try {
-      const { rowCount } = await db().query('UPDATE mail_messages SET folder = $2 WHERE id = $1', [id, folder]);
+      const { rowCount } = await db().query(
+        `UPDATE mail_messages SET folder = $2
+          WHERE id = $1 AND (LOWER(to_email) = $3 OR LOWER(from_email) = $3)`,
+        [id, folder, req.mailAccount]
+      );
       if (!rowCount) return res.status(404).json({ error: 'Not found' });
       return res.json({ success: true, folder });
     } catch (err) {
@@ -395,10 +450,15 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     if (!text) return res.status(400).json({ error: 'The message is empty' });
 
     try {
+      // Sent as the person signed in, from their own address, with the
+      // shop's name in front of it so the recipient sees who it is.
+      const display = MAIL_FROM.replace(/\s*<[^>]*>\s*$/, '').trim() || 'Nalèa XoXo';
+      const fromLine = `${display} <${req.mailAccount}>`;
+
       const r = await fetch(`${RESEND_API}/emails`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${RESEND_API_KEY}` },
-        body: JSON.stringify({ from: MAIL_FROM, to: [to], subject: subject || '(no subject)', text })
+        body: JSON.stringify({ from: fromLine, to: [to], subject: subject || '(no subject)', text })
       });
       const sent = await r.json().catch(() => ({}));
       if (!r.ok) {
@@ -421,8 +481,8 @@ function mountMail({ app, verifyProxySignature, noStore }) {
          ON CONFLICT (provider_id) DO NOTHING`,
         [
           sent.id ? `sent:${sent.id}` : `sent:${Date.now()}`,
-          'Nalèa XoXo',
-          MAIL_FROM.replace(/^.*<|>.*$/g, '').toLowerCase(),
+          display,
+          req.mailAccount,
           to,
           subject,
           previewOf(text, ''),
