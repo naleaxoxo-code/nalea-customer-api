@@ -2449,6 +2449,11 @@ async function sendReviewRequestEmail(toEmail, firstName, lineItems) {
   }
 }
 
+// ===== MAIL =====
+// The Designer Space inbox: its routes, its inbound webhook and its storage.
+const { mountMail } = require('./mail');
+mountMail({ app, verifyProxySignature, noStore });
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Nalea API listening on port ${PORT}`);
