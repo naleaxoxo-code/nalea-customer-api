@@ -1,0 +1,418 @@
+// ===== MAIL =====
+//
+// Real email for the Designer Space inbox.
+//
+// Receiving: Resend catches mail for the domain and calls the webhook below.
+// The webhook carries metadata only — never the body or attachments — so the
+// full message is fetched from the Receiving API straight after. Resend keeps
+// every message on its side even when this server is down, so a missed webhook
+// loses nothing; it can be fetched later by id.
+//
+// Sending: the store already sends through Resend, so replies reuse that.
+//
+// Storage: Postgres. Customer metafields hold the rest of this API's data, but
+// they cap out at 64KB per field and are rate limited per shop, which an inbox
+// would blow through in a week.
+
+const crypto = require('crypto');
+const { Pool } = require('pg');
+
+const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
+
+const RESEND_API_KEY = process.env.RESEND_API_KEY;
+const RESEND_WEBHOOK_SECRET = process.env.RESEND_WEBHOOK_SECRET;
+const DATABASE_URL = process.env.DATABASE_URL;
+// Overridable so the suite can point at a local stand-in instead of the real API.
+const RESEND_API = process.env.RESEND_API_BASE || 'https://api.resend.com';
+
+// Who may read this mailbox. Comma-separated Shopify customer ids. Unset means
+// nobody — failing closed, because the alternative is serving someone's inbox
+// to whoever is logged in.
+const MAIL_OWNERS = (process.env.MAIL_OWNER_CUSTOMER_IDS || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
+
+const MAIL_FROM = process.env.MAIL_FROM || 'Nalèa XoXo <mphosauli@naleaxoxo.com>';
+
+const FOLDERS = new Set(['inbox', 'sent', 'drafts', 'spam', 'trash', 'archive']);
+
+let pool = null;
+
+function db() {
+  if (!DATABASE_URL) return null;
+  if (!pool) {
+    pool = new Pool({
+      connectionString: DATABASE_URL,
+      // Managed Postgres (Railway, Supabase, Neon) terminates TLS with a cert
+      // chain Node does not ship a root for. The connection is still encrypted.
+      ssl: /localhost|127\.0\.0\.1/.test(DATABASE_URL) ? false : { rejectUnauthorized: false },
+      max: 5,
+      idleTimeoutMillis: 30000
+    });
+    pool.on('error', err => console.error('mail: idle client error', err.message));
+  }
+  return pool;
+}
+
+async function ensureSchema() {
+  const p = db();
+  if (!p) return false;
+  await p.query(`
+    CREATE TABLE IF NOT EXISTS mail_messages (
+      id              BIGSERIAL PRIMARY KEY,
+      provider_id     TEXT UNIQUE,
+      folder          TEXT NOT NULL DEFAULT 'inbox',
+      from_name       TEXT,
+      from_email      TEXT NOT NULL DEFAULT '',
+      to_email        TEXT NOT NULL DEFAULT '',
+      subject         TEXT NOT NULL DEFAULT '',
+      preview         TEXT NOT NULL DEFAULT '',
+      body_text       TEXT,
+      body_html       TEXT,
+      thread_key      TEXT,
+      is_read         BOOLEAN NOT NULL DEFAULT FALSE,
+      is_starred      BOOLEAN NOT NULL DEFAULT FALSE,
+      has_attachments BOOLEAN NOT NULL DEFAULT FALSE,
+      received_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS mail_folder_date ON mail_messages (folder, received_at DESC);
+    CREATE INDEX IF NOT EXISTS mail_thread ON mail_messages (thread_key, received_at);
+  `);
+  return true;
+}
+
+/* Resend signs webhooks with Svix. The signed payload is id.timestamp.body,
+   the secret is base64 after the whsec_ prefix, and the header can carry
+   several space-separated signatures during a secret rotation, so any match
+   counts. The timestamp is checked to stop an old request being replayed. */
+function verifySvix(req) {
+  if (!RESEND_WEBHOOK_SECRET) return false;
+  const id = req.get('svix-id');
+  const ts = req.get('svix-timestamp');
+  const sigHeader = req.get('svix-signature');
+  if (!id || !ts || !sigHeader || !req.rawBody) return false;
+
+  const age = Math.abs(Date.now() / 1000 - Number(ts));
+  if (!Number.isFinite(age) || age > 300) return false;
+
+  const secret = Buffer.from(RESEND_WEBHOOK_SECRET.replace(/^whsec_/, ''), 'base64');
+  const expected = crypto
+    .createHmac('sha256', secret)
+    .update(`${id}.${ts}.${req.rawBody.toString('utf8')}`)
+    .digest('base64');
+
+  for (const part of sigHeader.split(' ')) {
+    const given = part.includes(',') ? part.split(',')[1] : part;
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(given || '', 'utf8');
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  }
+  return false;
+}
+
+async function fetchReceived(emailId) {
+  if (!RESEND_API_KEY) return null;
+  const r = await fetch(`${RESEND_API}/emails/receiving/${encodeURIComponent(emailId)}`, {
+    headers: { Authorization: `Bearer ${RESEND_API_KEY}` }
+  });
+  if (!r.ok) {
+    console.error('mail: receiving fetch failed', r.status, (await r.text()).slice(0, 200));
+    return null;
+  }
+  return r.json();
+}
+
+function firstString(...vals) {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+    if (Array.isArray(v) && typeof v[0] === 'string' && v[0].trim()) return v[0].trim();
+  }
+  return '';
+}
+
+/* A reply keeps the subject with Re: stuck on the front, so stripping those
+   prefixes groups a conversation without needing the Message-ID chain. */
+function threadKeyFor(subject, from) {
+  const base = (subject || '').replace(/^((re|fwd|fw)\s*:\s*)+/i, '').trim().toLowerCase();
+  return base ? base.slice(0, 180) : `nosubject:${(from || '').toLowerCase()}`;
+}
+
+function previewOf(text, html) {
+  const src = text || String(html || '').replace(/<[^>]*>/g, ' ');
+  return src.replace(/\s+/g, ' ').trim().slice(0, 200);
+}
+
+function isOwner(req) {
+  const id = String(req.query.logged_in_customer_id || '');
+  return Boolean(id) && MAIL_OWNERS.includes(id);
+}
+
+function mountMail({ app, verifyProxySignature, noStore }) {
+  // The schema is created once at boot. A failure here is logged rather than
+  // fatal so the rest of the API still serves if the database is not up yet.
+  ensureSchema()
+    .then(ok => console.log(ok ? 'mail: schema ready' : 'mail: DATABASE_URL not set — mail endpoints will 503'))
+    .catch(err => console.error('mail: schema failed —', err.message));
+
+  function guard(req, res) {
+    // Who you are is settled before anything about this server is admitted —
+    // an unsigned caller should learn nothing, including how it is configured.
+    if (!verifyProxySignature(req.query)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return false;
+    }
+    if (!isOwner(req)) {
+      res.status(403).json({ error: 'Forbidden' });
+      return false;
+    }
+    if (!db()) {
+      res.status(503).json({ error: 'Mail storage is not configured' });
+      return false;
+    }
+    return true;
+  }
+
+  // ===== INBOUND WEBHOOK =====
+  app.post('/webhooks/resend-inbound', async (req, res) => {
+    if (!verifySvix(req)) return res.status(401).json({ error: 'Bad signature' });
+
+    const event = req.body || {};
+    if (event.type !== 'email.received') return res.json({ ok: true, ignored: event.type || null });
+
+    // Acknowledge immediately. Resend retries on a slow or failed reply, and a
+    // duplicate delivery would otherwise arrive while the first is still being
+    // fetched. The insert below is idempotent on provider_id regardless.
+    res.json({ ok: true });
+
+    const emailId = event.data && (event.data.email_id || event.data.id);
+    if (!emailId) return;
+
+    try {
+      const full = (await fetchReceived(emailId)) || {};
+      const data = event.data || {};
+
+      const from = firstString(full.from, data.from);
+      const match = from.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
+      const fromName = match ? match[1].trim() : '';
+      const fromEmail = (match ? match[2] : from).toLowerCase();
+      const subject = firstString(full.subject, data.subject);
+      const text = typeof full.text === 'string' ? full.text : '';
+      const html = typeof full.html === 'string' ? full.html : '';
+
+      await db().query(
+        `INSERT INTO mail_messages
+           (provider_id, folder, from_name, from_email, to_email, subject, preview,
+            body_text, body_html, thread_key, has_attachments, received_at)
+         VALUES ($1,'inbox',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         ON CONFLICT (provider_id) DO NOTHING`,
+        [
+          String(emailId),
+          fromName,
+          fromEmail,
+          firstString(full.to, data.to),
+          subject,
+          previewOf(text, html),
+          text,
+          html,
+          threadKeyFor(subject, fromEmail),
+          Array.isArray(full.attachments) && full.attachments.length > 0,
+          full.created_at || data.created_at || new Date().toISOString()
+        ]
+      );
+    } catch (err) {
+      // Nothing is lost: Resend keeps the message and it can be pulled by id.
+      console.error('mail: store failed for', emailId, '—', err.message);
+    }
+  });
+
+  // ===== LIST =====
+  app.get('/mail/messages', async (req, res) => {
+    noStore(res);
+    if (!guard(req, res)) return;
+
+    const folder = FOLDERS.has(req.query.folder) ? req.query.folder : 'inbox';
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
+    const search = String(req.query.q || '').trim();
+
+    try {
+      const params = [folder, limit];
+      let where = 'folder = $1';
+      if (search) {
+        params.splice(1, 0, `%${search}%`);
+        where += ' AND (subject ILIKE $2 OR from_email ILIKE $2 OR from_name ILIKE $2 OR preview ILIKE $2)';
+        params[params.length - 1] = limit;
+      }
+      const { rows } = await db().query(
+        `SELECT id, from_name, from_email, to_email, subject, preview, thread_key,
+                is_read, is_starred, has_attachments, received_at
+           FROM mail_messages
+          WHERE ${where}
+          ORDER BY received_at DESC
+          LIMIT $${params.length}`,
+        params
+      );
+      return res.json({ success: true, folder, messages: rows });
+    } catch (err) {
+      console.error('mail: list failed —', err.message);
+      return res.status(500).json({ error: 'Could not load mail' });
+    }
+  });
+
+  // ===== COUNTS (for the sidebar) =====
+  app.get('/mail/counts', async (req, res) => {
+    noStore(res);
+    if (!guard(req, res)) return;
+    try {
+      const { rows } = await db().query(
+        `SELECT folder, COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE NOT is_read)::int AS unread
+           FROM mail_messages GROUP BY folder`
+      );
+      const counts = {};
+      for (const r of rows) counts[r.folder] = { total: r.total, unread: r.unread };
+      return res.json({ success: true, counts });
+    } catch (err) {
+      console.error('mail: counts failed —', err.message);
+      return res.status(500).json({ error: 'Could not load counts' });
+    }
+  });
+
+  // ===== ONE MESSAGE, WITH ITS THREAD =====
+  app.get('/mail/messages/:id', async (req, res) => {
+    noStore(res);
+    if (!guard(req, res)) return;
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
+
+    try {
+      const { rows } = await db().query('SELECT * FROM mail_messages WHERE id = $1', [id]);
+      if (!rows.length) return res.status(404).json({ error: 'Not found' });
+      const message = rows[0];
+
+      const thread = await db().query(
+        `SELECT id, from_name, from_email, subject, body_text, body_html, folder, received_at
+           FROM mail_messages
+          WHERE thread_key = $1
+          ORDER BY received_at ASC
+          LIMIT 50`,
+        [message.thread_key]
+      );
+
+      // Opening a message is what marks it read, the same as any mail client.
+      await db().query('UPDATE mail_messages SET is_read = TRUE WHERE id = $1', [id]);
+      message.is_read = true;
+
+      return res.json({ success: true, message, thread: thread.rows });
+    } catch (err) {
+      console.error('mail: read failed —', err.message);
+      return res.status(500).json({ error: 'Could not open the message' });
+    }
+  });
+
+  // ===== FLAGS =====
+  app.post('/mail/messages/:id/flags', async (req, res) => {
+    noStore(res);
+    if (!guard(req, res)) return;
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
+
+    const sets = [];
+    const params = [id];
+    for (const key of ['is_read', 'is_starred']) {
+      if (typeof req.body[key] === 'boolean') {
+        params.push(req.body[key]);
+        sets.push(`${key} = $${params.length}`);
+      }
+    }
+    if (!sets.length) return res.status(400).json({ error: 'Nothing to change' });
+
+    try {
+      await db().query(`UPDATE mail_messages SET ${sets.join(', ')} WHERE id = $1`, params);
+      return res.json({ success: true });
+    } catch (err) {
+      console.error('mail: flags failed —', err.message);
+      return res.status(500).json({ error: 'Could not update the message' });
+    }
+  });
+
+  // ===== MOVE BETWEEN FOLDERS =====
+  app.post('/mail/messages/:id/move', async (req, res) => {
+    noStore(res);
+    if (!guard(req, res)) return;
+    const id = parseInt(req.params.id, 10);
+    const folder = req.body && req.body.folder;
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
+    if (!FOLDERS.has(folder)) return res.status(400).json({ error: 'Unknown folder' });
+
+    try {
+      const { rowCount } = await db().query('UPDATE mail_messages SET folder = $2 WHERE id = $1', [id, folder]);
+      if (!rowCount) return res.status(404).json({ error: 'Not found' });
+      return res.json({ success: true, folder });
+    } catch (err) {
+      console.error('mail: move failed —', err.message);
+      return res.status(500).json({ error: 'Could not move the message' });
+    }
+  });
+
+  // ===== SEND =====
+  app.post('/mail/send', async (req, res) => {
+    noStore(res);
+    if (!guard(req, res)) return;
+    if (!RESEND_API_KEY) return res.status(503).json({ error: 'Sending is not configured' });
+
+    const to = String((req.body && req.body.to) || '').trim();
+    const subject = String((req.body && req.body.subject) || '').trim();
+    const text = String((req.body && req.body.text) || '').trim();
+    const replyTo = parseInt(req.body && req.body.in_reply_to, 10);
+
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'Bad recipient' });
+    if (!text) return res.status(400).json({ error: 'The message is empty' });
+
+    try {
+      const r = await fetch(`${RESEND_API}/emails`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${RESEND_API_KEY}` },
+        body: JSON.stringify({ from: MAIL_FROM, to: [to], subject: subject || '(no subject)', text })
+      });
+      const sent = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        console.error('mail: send failed', r.status, JSON.stringify(sent).slice(0, 300));
+        return res.status(502).json({ error: 'The message could not be sent' });
+      }
+
+      // Keep a copy in Sent, on the same thread as whatever it answered.
+      let threadKey = threadKeyFor(subject, to);
+      if (Number.isInteger(replyTo)) {
+        const prev = await db().query('SELECT thread_key FROM mail_messages WHERE id = $1', [replyTo]);
+        if (prev.rows.length) threadKey = prev.rows[0].thread_key;
+      }
+
+      await db().query(
+        `INSERT INTO mail_messages
+           (provider_id, folder, from_name, from_email, to_email, subject, preview,
+            body_text, thread_key, is_read, received_at)
+         VALUES ($1,'sent',$2,$3,$4,$5,$6,$7,$8,TRUE,NOW())
+         ON CONFLICT (provider_id) DO NOTHING`,
+        [
+          sent.id ? `sent:${sent.id}` : `sent:${Date.now()}`,
+          'Nalèa XoXo',
+          MAIL_FROM.replace(/^.*<|>.*$/g, '').toLowerCase(),
+          to,
+          subject,
+          previewOf(text, ''),
+          text,
+          threadKey
+        ]
+      );
+
+      return res.json({ success: true, id: sent.id || null });
+    } catch (err) {
+      console.error('mail: send threw —', err.message);
+      return res.status(500).json({ error: 'The message could not be sent' });
+    }
+  });
+}
+
+module.exports = { mountMail };
