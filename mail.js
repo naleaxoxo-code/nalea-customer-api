@@ -435,6 +435,27 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     }
   });
 
+  // ===== DELETE PERMANENTLY =====
+  app.post('/mail/messages/:id/delete', async (req, res) => {
+    noStore(res);
+    if (!guard(req, res)) return;
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
+
+    try {
+      const { rowCount } = await db().query(
+        `DELETE FROM mail_messages
+          WHERE id = $1 AND (LOWER(to_email) = $2 OR LOWER(from_email) = $2)`,
+        [id, req.mailAccount]
+      );
+      if (!rowCount) return res.status(404).json({ error: 'Not found' });
+      return res.json({ success: true, deleted: true });
+    } catch (err) {
+      console.error('mail: delete failed \u2014', err.message);
+      return res.status(500).json({ error: 'Could not delete the message' });
+    }
+  });
+
   // ===== SEND =====
   app.post('/mail/send', async (req, res) => {
     noStore(res);
