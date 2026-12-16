@@ -193,7 +193,9 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       const full = (await fetchReceived(emailId)) || {};
       const data = event.data || {};
 
-      const from = firstString(full.from, data.from);
+      // The webhook's `from` is the bare address; the sender's display name
+      // survives only on the original header, so that is read first.
+      const from = firstString(full.headers && full.headers.from, full.from, data.from);
       const match = from.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
       const fromName = match ? match[1].trim() : '';
       const fromEmail = (match ? match[2] : from).toLowerCase();
@@ -236,24 +238,42 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
     const search = String(req.query.q || '').trim();
 
+    // The inbox screen draws every folder and every thread in one go, so it
+    // asks for the bodies up front rather than opening each message to get
+    // them — opening is what marks a message read, and pre-fetching would
+    // mark the whole mailbox read before anyone had looked at it.
+    const full = req.query.full === '1';
+    const cols = full
+      ? `id, folder, from_name, from_email, to_email, subject, preview, body_text,
+         body_html, thread_key, is_read, is_starred, has_attachments, received_at`
+      : `id, from_name, from_email, to_email, subject, preview, thread_key,
+         is_read, is_starred, has_attachments, received_at`;
+
+    // Built positionally so the placeholders always match what is passed —
+    // every clause appends its own value as it adds its own $n.
+    const params = [];
+    const clauses = [];
+    if (req.query.folder !== 'all') {
+      params.push(folder);
+      clauses.push(`folder = $${params.length}`);
+    }
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      clauses.push(`(subject ILIKE $${n} OR from_email ILIKE $${n} OR from_name ILIKE $${n} OR preview ILIKE $${n})`);
+    }
+    params.push(limit);
+
     try {
-      const params = [folder, limit];
-      let where = 'folder = $1';
-      if (search) {
-        params.splice(1, 0, `%${search}%`);
-        where += ' AND (subject ILIKE $2 OR from_email ILIKE $2 OR from_name ILIKE $2 OR preview ILIKE $2)';
-        params[params.length - 1] = limit;
-      }
       const { rows } = await db().query(
-        `SELECT id, from_name, from_email, to_email, subject, preview, thread_key,
-                is_read, is_starred, has_attachments, received_at
+        `SELECT ${cols}
            FROM mail_messages
-          WHERE ${where}
+          ${clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''}
           ORDER BY received_at DESC
           LIMIT $${params.length}`,
         params
       );
-      return res.json({ success: true, folder, messages: rows });
+      return res.json({ success: true, folder: req.query.folder === 'all' ? 'all' : folder, messages: rows });
     } catch (err) {
       console.error('mail: list failed —', err.message);
       return res.status(500).json({ error: 'Could not load mail' });
@@ -300,9 +320,13 @@ function mountMail({ app, verifyProxySignature, noStore }) {
         [message.thread_key]
       );
 
-      // Opening a message is what marks it read, the same as any mail client.
-      await db().query('UPDATE mail_messages SET is_read = TRUE WHERE id = $1', [id]);
-      message.is_read = true;
+      // Reading is marked only when the caller says someone actually opened
+      // it. The inbox screen loads every message up front to draw its list,
+      // and that must not quietly mark the whole mailbox read.
+      if (req.query.read === '1') {
+        await db().query('UPDATE mail_messages SET is_read = TRUE WHERE id = $1', [id]);
+        message.is_read = true;
+      }
 
       return res.json({ success: true, message, thread: thread.rows });
     } catch (err) {
