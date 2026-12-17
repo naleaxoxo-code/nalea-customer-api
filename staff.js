@@ -168,6 +168,13 @@ async function ensureStaffSchema(pool) {
     CREATE INDEX IF NOT EXISTS mail_staff_session_expiry ON mail_staff_session (expires_at);
     -- A code is good for one sign-in only, so a shoulder-surfed six digits
     -- cannot be reused inside its own thirty-second window.
+    -- Minutes spent with the inbox actually open, gathered a few at a time.
+    CREATE TABLE IF NOT EXISTS mail_staff_activity (
+      staff_id BIGINT NOT NULL REFERENCES mail_staff(id) ON DELETE CASCADE,
+      day      DATE NOT NULL,
+      minutes  INT NOT NULL DEFAULT 0,
+      PRIMARY KEY (staff_id, day)
+    );
     CREATE TABLE IF NOT EXISTS mail_staff_used (
       staff_id BIGINT NOT NULL REFERENCES mail_staff(id) ON DELETE CASCADE,
       step     BIGINT NOT NULL,
@@ -202,14 +209,35 @@ async function staffForRequest(pool, req) {
       [hashToken(token)]
     );
     if (!rows.length) return null;
-    pool
-      .query(`UPDATE mail_staff SET last_seen_at = NOW() WHERE id = $1`, [rows[0].id])
-      .catch(() => {});
+    noteSeen(pool, rows[0].id).catch(() => {});
     return rows[0];
   } catch (err) {
     console.error('staff: lookup failed —', err.message);
     return null;
   }
+}
+
+/* Hours are measured as the gap between one sign of life and the next, which
+   is only honest while those signs keep coming — so the inbox pings every
+   couple of minutes whenever its tab is in front. A gap longer than
+   ACTIVE_GAP_MIN means they went away and came back, and the time in between
+   is not counted. What this measures is time with the inbox open and in front
+   of them, which is not the same as time worked, and should not be read as if
+   it were. */
+const ACTIVE_GAP_MIN = Number(process.env.MAIL_STAFF_ACTIVE_GAP_MIN || 10);
+
+async function noteSeen(pool, id) {
+  const { rows } = await pool.query(`SELECT last_seen_at FROM mail_staff WHERE id = $1`, [id]);
+  const prev = rows[0] && rows[0].last_seen_at;
+  await pool.query(`UPDATE mail_staff SET last_seen_at = NOW() WHERE id = $1`, [id]);
+  if (!prev) return;
+  const minutes = Math.round((Date.now() - new Date(prev).getTime()) / 60000);
+  if (minutes < 1 || minutes > ACTIVE_GAP_MIN) return;
+  await pool.query(
+    `INSERT INTO mail_staff_activity (staff_id, day, minutes) VALUES ($1, CURRENT_DATE, $2)
+     ON CONFLICT (staff_id, day) DO UPDATE SET minutes = mail_staff_activity.minutes + EXCLUDED.minutes`,
+    [id, minutes]
+  );
 }
 
 function isOwner(req) {
@@ -259,6 +287,64 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     } catch (err) {
       console.error('staff: list failed —', err.message);
       return bad(res, 500, 'Could not load the staff list');
+    }
+  });
+
+  // ----- owner: who is working -----
+  app.get('/staff/activity', async (req, res) => {
+    noStore(res);
+    if (!ownerOnly(req, res)) return;
+    const days = Math.min(Math.max(parseInt(req.query.days, 10) || 14, 1), 60);
+    try {
+      const people = await db().query(
+        `SELECT s.id, s.name, s.address, s.is_active, s.enrolled_at, s.last_seen_at,
+                COALESCE(today.minutes, 0)::int  AS today_minutes,
+                COALESCE(span.minutes, 0)::int   AS span_minutes,
+                COALESCE(all_time.minutes, 0)::int AS total_minutes
+           FROM mail_staff s
+           LEFT JOIN mail_staff_activity today
+                  ON today.staff_id = s.id AND today.day = CURRENT_DATE
+           LEFT JOIN LATERAL (
+                  SELECT SUM(minutes) AS minutes FROM mail_staff_activity a
+                   WHERE a.staff_id = s.id AND a.day > CURRENT_DATE - $1::int
+                ) span ON TRUE
+           LEFT JOIN LATERAL (
+                  SELECT SUM(minutes) AS minutes FROM mail_staff_activity a
+                   WHERE a.staff_id = s.id
+                ) all_time ON TRUE
+          ORDER BY s.created_at ASC`,
+        [days]
+      );
+
+      // One row per person per day, so the page can draw a chart without
+      // guessing at the days nobody worked.
+      const series = await db().query(
+        `SELECT staff_id, day::text AS day, minutes
+           FROM mail_staff_activity
+          WHERE day > CURRENT_DATE - $1::int
+          ORDER BY day ASC`,
+        [days]
+      );
+
+      const onlineFor = Number(process.env.MAIL_STAFF_ONLINE_MIN || 5);
+      const now = Date.now();
+      const staff = people.rows.map(r => ({
+        ...r,
+        online: Boolean(
+          r.is_active && r.last_seen_at && now - new Date(r.last_seen_at).getTime() < onlineFor * 60000
+        )
+      }));
+
+      return res.json({
+        success: true,
+        days,
+        online_within_minutes: onlineFor,
+        staff,
+        series: series.rows
+      });
+    } catch (err) {
+      console.error('staff: activity failed \u2014', err.message);
+      return res.status(500).json({ error: 'Could not load the hours' });
     }
   });
 
