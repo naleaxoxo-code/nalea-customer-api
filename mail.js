@@ -16,6 +16,7 @@
 
 const crypto = require('crypto');
 const { Pool } = require('pg');
+const { mountStaff, ensureStaffSchema, staffForRequest } = require('./staff');
 
 const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
 
@@ -177,23 +178,37 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // The schema is created once at boot. A failure here is logged rather than
   // fatal so the rest of the API still serves if the database is not up yet.
   ensureSchema()
-    .then(ok => console.log(ok ? 'mail: schema ready' : 'mail: DATABASE_URL not set — mail endpoints will 503'))
+    .then(async ok => {
+      console.log(ok ? 'mail: schema ready' : 'mail: DATABASE_URL not set — mail endpoints will 503');
+      if (ok) await ensureStaffSchema(db());
+    })
     .catch(err => console.error('mail: schema failed —', err.message));
 
-  function guard(req, res) {
+  // The staff door: a way in for an employee who has no Shopify account and
+  // no personal address we want tied to the shop.
+  mountStaff({ app, verifyProxySignature, noStore, db });
+
+  async function guard(req, res) {
     // Who you are is settled before anything about this server is admitted —
     // an unsigned caller should learn nothing, including how it is configured.
     if (!verifyProxySignature(req.query)) {
       res.status(401).json({ error: 'Unauthorized' });
       return false;
     }
-    const account = accountFor(req);
-    if (!account) {
-      res.status(403).json({ error: 'Forbidden' });
-      return false;
-    }
     if (!db()) {
       res.status(503).json({ error: 'Mail storage is not configured' });
+      return false;
+    }
+    // Two doors lead here. The shop owner arrives signed in to Shopify; an
+    // employee arrives with a token from the staff door. Either way what comes
+    // out is one address, and the rest of this file knows nothing else.
+    let account = accountFor(req);
+    if (!account) {
+      const person = await staffForRequest(db(), req);
+      if (person) account = person.address;
+    }
+    if (!account) {
+      res.status(403).json({ error: 'Forbidden' });
       return false;
     }
     // Everything downstream works from this, never from the request.
@@ -259,7 +274,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // ===== LIST =====
   app.get('/mail/messages', async (req, res) => {
     noStore(res);
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
 
     const folder = FOLDERS.has(req.query.folder) ? req.query.folder : 'inbox';
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
@@ -316,7 +331,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // ===== COUNTS (for the sidebar) =====
   app.get('/mail/counts', async (req, res) => {
     noStore(res);
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
     try {
       const { rows } = await db().query(
         `SELECT folder, COUNT(*)::int AS total,
@@ -338,7 +353,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // ===== ONE MESSAGE, WITH ITS THREAD =====
   app.get('/mail/messages/:id', async (req, res) => {
     noStore(res);
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
     const id = parseInt(req.params.id, 10);
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
 
@@ -383,7 +398,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // ===== FLAGS =====
   app.post('/mail/messages/:id/flags', async (req, res) => {
     noStore(res);
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
     const id = parseInt(req.params.id, 10);
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
 
@@ -415,7 +430,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // ===== MOVE BETWEEN FOLDERS =====
   app.post('/mail/messages/:id/move', async (req, res) => {
     noStore(res);
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
     const id = parseInt(req.params.id, 10);
     const folder = req.body && req.body.folder;
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
@@ -438,7 +453,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // ===== DELETE PERMANENTLY =====
   app.post('/mail/messages/:id/delete', async (req, res) => {
     noStore(res);
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
     const id = parseInt(req.params.id, 10);
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'Bad id' });
 
@@ -459,7 +474,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   // ===== SEND =====
   app.post('/mail/send', async (req, res) => {
     noStore(res);
-    if (!guard(req, res)) return;
+    if (!(await guard(req, res))) return;
     if (!RESEND_API_KEY) return res.status(503).json({ error: 'Sending is not configured' });
 
     const to = String((req.body && req.body.to) || '').trim();
