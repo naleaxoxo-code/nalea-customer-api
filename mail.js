@@ -17,6 +17,7 @@
 const crypto = require('crypto');
 const { Pool } = require('pg');
 const { mountStaff, ensureStaffSchema, staffForRequest } = require('./staff');
+const attach = require('./attachments');
 
 const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
 
@@ -36,6 +37,34 @@ const RESEND_API = process.env.RESEND_API_BASE || 'https://api.resend.com';
 // logged in. MAIL_OWNER_CUSTOMER_IDS is still honoured for anyone set up
 // before addresses were per-person: those ids share MAIL_FROM's address.
 const MAIL_FROM = process.env.MAIL_FROM || 'Nalèa XoXo <mphosauli@naleaxoxo.com>';
+
+/* Our composer is the only thing that produces this HTML, but it still comes
+   in over the wire, so it is reduced to a small set of tags that carry
+   formatting and nothing that can carry behaviour. Anything else is dropped
+   rather than escaped: a stray <script> in an outgoing email is nobody's
+   idea of formatting. */
+const SAFE_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 's', 'strike', 'br', 'p', 'div',
+  'ul', 'ol', 'li', 'blockquote', 'span']);
+
+function safeHtml(raw) {
+  if (!raw) return '';
+  let out = String(raw).slice(0, 200000);
+  // Whole elements that must never survive, contents and all.
+  out = out.replace(/<(script|style|iframe|object|embed|link|meta)\b[\s\S]*?<\/\1\s*>/gi, '');
+  out = out.replace(/<(script|style|iframe|object|embed|link|meta)\b[^>]*>/gi, '');
+  out = out.replace(/<!--[\s\S]*?-->/g, '');
+  // Then every remaining tag, keeping only the ones on the list and only
+  // text-align on them; no href, no src, no on-anything.
+  out = out.replace(/<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g, (whole, tag, attrs) => {
+    const name = tag.toLowerCase();
+    if (!SAFE_TAGS.has(name)) return '';
+    if (whole[1] === '/') return '</' + name + '>';
+    const align = /(?:^|[\s;"'])text-align\s*:\s*(left|right|center|justify)/i.exec(attrs || '');
+    const style = align ? ' style="text-align:' + align[1].toLowerCase() + '"' : '';
+    return '<' + name + style + (name === 'br' ? ' /' : '') + '>';
+  });
+  return out.trim();
+}
 
 function bareAddress(value) {
   const m = String(value || '').match(/<([^>]+)>/);
@@ -180,13 +209,19 @@ function mountMail({ app, verifyProxySignature, noStore }) {
   ensureSchema()
     .then(async ok => {
       console.log(ok ? 'mail: schema ready' : 'mail: DATABASE_URL not set — mail endpoints will 503');
-      if (ok) await ensureStaffSchema(db());
+      if (ok) {
+        await ensureStaffSchema(db());
+        await attach.ensureAttachmentSchema(db());
+      }
     })
     .catch(err => console.error('mail: schema failed —', err.message));
 
   // The staff door: a way in for an employee who has no Shopify account and
   // no personal address we want tied to the shop.
   mountStaff({ app, verifyProxySignature, noStore, db });
+
+  // Photos, videos and documents: the ones that arrive and the ones sent.
+  attach.mountAttachments({ app, guard, noStore, db });
 
   async function guard(req, res) {
     // Who you are is settled before anything about this server is admitted —
@@ -245,12 +280,13 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       const text = typeof full.text === 'string' ? full.text : '';
       const html = typeof full.html === 'string' ? full.html : '';
 
-      await db().query(
+      const stored = await db().query(
         `INSERT INTO mail_messages
            (provider_id, folder, from_name, from_email, to_email, subject, preview,
             body_text, body_html, thread_key, has_attachments, received_at)
          VALUES ($1,'inbox',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-         ON CONFLICT (provider_id) DO NOTHING`,
+         ON CONFLICT (provider_id) DO NOTHING
+         RETURNING id`,
         [
           String(emailId),
           fromName,
@@ -265,6 +301,15 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           full.created_at || data.created_at || new Date().toISOString()
         ]
       );
+
+      /* The webhook carries no files, only their names, and the links behind
+         them die within the hour. Whatever came with this message is copied
+         here now, while it still can be. */
+      const newId = stored.rows[0] && stored.rows[0].id;
+      if (newId && Array.isArray(full.attachments) && full.attachments.length > 0) {
+        const kept = await attach.storeIncoming(db(), { emailId, messageId: newId });
+        console.log('mail: kept', kept, 'of', full.attachments.length, 'files for', emailId);
+      }
     } catch (err) {
       // Nothing is lost: Resend keeps the message and it can be pulled by id.
       console.error('mail: store failed for', emailId, '—', err.message);
@@ -321,6 +366,19 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           LIMIT $${params.length}`,
         params
       );
+      /* The inbox draws everything in one pass, so the files are listed in
+         the same breath. Only their names and sizes travel here; the bytes
+         are fetched one at a time, when someone asks for one. */
+      if (full && rows.length) {
+        const files = await attach.listFor(db(), rows.map(r => r.id));
+        const byMessage = new Map();
+        for (const f of files) {
+          const list = byMessage.get(String(f.message_id)) || [];
+          list.push(f);
+          byMessage.set(String(f.message_id), list);
+        }
+        for (const row of rows) row.attachments = byMessage.get(String(row.id)) || [];
+      }
       return res.json({ success: true, folder: req.query.folder === 'all' ? 'all' : folder, messages: rows });
     } catch (err) {
       console.error('mail: list failed —', err.message);
@@ -386,6 +444,12 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           [id, req.mailAccount]
         );
         message.is_read = true;
+      }
+
+      const files = await attach.listFor(db(), [message.id, ...thread.rows.map(t => t.id)]);
+      message.attachments = files.filter(f => String(f.message_id) === String(message.id));
+      for (const t of thread.rows) {
+        t.attachments = files.filter(f => String(f.message_id) === String(t.id));
       }
 
       return res.json({ success: true, message, thread: thread.rows });
@@ -493,7 +557,12 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           RETURNING id`,
           [id, to, subject, text, previewOf(text, ''), req.mailAccount]
         );
-        if (rows.length) return res.json({ success: true, id: rows[0].id });
+        if (rows.length) {
+          await attach.linkTo(db(), req.mailAccount, body.attachment_ids, rows[0].id)
+            .catch(e => console.error('mail: draft attachment link failed \u2014', e.message));
+          const files = await attach.listFor(db(), [rows[0].id]);
+          return res.json({ success: true, id: rows[0].id, attachments: files });
+        }
         // It was removed or sent while being written; fall through and make a new one.
       }
       const { rows } = await db().query(
@@ -513,7 +582,10 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           threadKeyFor(subject, req.mailAccount)
         ]
       );
-      return res.json({ success: true, id: rows[0].id });
+      await attach.linkTo(db(), req.mailAccount, body.attachment_ids, rows[0].id)
+        .catch(e => console.error('mail: draft attachment link failed \u2014', e.message));
+      const files = await attach.listFor(db(), [rows[0].id]);
+      return res.json({ success: true, id: rows[0].id, attachments: files });
     } catch (err) {
       console.error('mail: draft failed \u2014', err.message);
       return res.status(500).json({ error: 'Could not save the draft' });
@@ -529,12 +601,40 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     const to = String((req.body && req.body.to) || '').trim();
     const subject = String((req.body && req.body.subject) || '').trim();
     const text = String((req.body && req.body.text) || '').trim();
+    // A formatted message arrives as both: the HTML for mail readers that want
+    // it, and the plain text for those that do not. Only the HTML is trusted
+    // to our own composer, so it is cleaned before it goes anywhere.
+    const html = safeHtml(String((req.body && req.body.html) || ''));
     const replyTo = parseInt(req.body && req.body.in_reply_to, 10);
 
+    let fileIds = Array.isArray(req.body && req.body.attachment_ids) ? req.body.attachment_ids : [];
+
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'Bad recipient' });
-    if (!text) return res.status(400).json({ error: 'The message is empty' });
+    if (!text && !fileIds.length) return res.status(400).json({ error: 'The message is empty' });
 
     try {
+      /* A file saved with a draft belongs to the draft. The moment that draft
+         is being sent it belongs to nothing again, so it can be picked up with
+         the rest and carried out on the real message. */
+      const fromDraft = parseInt(req.body && req.body.draft_id, 10);
+      let released = [];
+      if (Number.isInteger(fromDraft)) {
+        released = await db().query(
+          `UPDATE mail_attachments SET message_id = NULL
+            WHERE message_id = $1 AND owner_address = $2
+          RETURNING id`,
+          [fromDraft, req.mailAccount]
+        ).then(r => r.rows.map(x => String(x.id)))
+         .catch(e => { console.error('mail: draft attachment release failed \u2014', e.message); return []; });
+        // A draft sent straight from the list says nothing about its files;
+        // whatever was kept with it goes.
+        if (!fileIds.length) fileIds = released;
+      }
+
+      // The files are gathered before anything leaves: a message that cannot
+      // carry what was attached to it should not go without them.
+      const claimed = await attach.claimForSend(db(), req.mailAccount, fileIds);
+      if (claimed.error) return res.status(400).json({ error: claimed.error });
       // Sent as the person signed in, from their own address, with the
       // shop's name in front of it so the recipient sees who it is.
       const display = MAIL_FROM.replace(/\s*<[^>]*>\s*$/, '').trim() || 'Nalèa XoXo';
@@ -543,11 +643,20 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       const r = await fetch(`${RESEND_API}/emails`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${RESEND_API_KEY}` },
-        body: JSON.stringify({ from: fromLine, to: [to], subject: subject || '(no subject)', text })
+        body: JSON.stringify(Object.assign(
+          { from: fromLine, to: [to], subject: subject || '(no subject)', text },
+          html ? { html } : {},
+          claimed.rows.length ? { attachments: attach.toResend(claimed.rows) } : {}
+        ))
       });
       const sent = await r.json().catch(() => ({}));
       if (!r.ok) {
         console.error('mail: send failed', r.status, JSON.stringify(sent).slice(0, 300));
+        // Nothing left, so the draft keeps what it had.
+        if (released.length) {
+          await attach.linkTo(db(), req.mailAccount, released, fromDraft)
+            .catch(e => console.error('mail: draft attachment restore failed \u2014', e.message));
+        }
         return res.status(502).json({ error: 'The message could not be sent' });
       }
 
@@ -558,12 +667,13 @@ function mountMail({ app, verifyProxySignature, noStore }) {
         if (prev.rows.length) threadKey = prev.rows[0].thread_key;
       }
 
-      await db().query(
+      const copy = await db().query(
         `INSERT INTO mail_messages
            (provider_id, folder, from_name, from_email, to_email, subject, preview,
-            body_text, thread_key, is_read, received_at)
-         VALUES ($1,'sent',$2,$3,$4,$5,$6,$7,$8,TRUE,NOW())
-         ON CONFLICT (provider_id) DO NOTHING`,
+            body_text, body_html, thread_key, is_read, has_attachments, received_at)
+         VALUES ($1,'sent',$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10,NOW())
+         ON CONFLICT (provider_id) DO NOTHING
+         RETURNING id`,
         [
           sent.id ? `sent:${sent.id}` : `sent:${Date.now()}`,
           display,
@@ -572,9 +682,18 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           subject,
           previewOf(text, ''),
           text,
-          threadKey
+          html || null,
+          threadKey,
+          claimed.rows.length > 0
         ]
       );
+
+      // The copy in Sent keeps the files, so they can be opened again later.
+      const copyId = copy.rows[0] && copy.rows[0].id;
+      if (copyId && claimed.rows.length) {
+        await attach.linkTo(db(), req.mailAccount, claimed.rows.map(r => r.id), copyId)
+          .catch(e => console.error('mail: attachment link failed \u2014', e.message));
+      }
 
       // If this started life as a draft, it is a real message now.
       const draftId = parseInt(req.body && req.body.draft_id, 10);
