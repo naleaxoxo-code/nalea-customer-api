@@ -471,6 +471,55 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     }
   });
 
+  // ===== DRAFTS =====
+  // A draft is just a message filed under drafts. Saving the same one again
+  // updates it in place rather than leaving a trail of half-written copies.
+  app.post('/mail/draft', async (req, res) => {
+    noStore(res);
+    if (!(await guard(req, res))) return;
+    const body = req.body || {};
+    const to = String(body.to || '').trim().toLowerCase();
+    const subject = String(body.subject || '').trim().slice(0, 300);
+    const text = typeof body.text === 'string' ? body.text : '';
+    const id = parseInt(body.id, 10);
+
+    try {
+      if (Number.isInteger(id)) {
+        const { rows } = await db().query(
+          `UPDATE mail_messages
+              SET to_email = $2, subject = $3, body_text = $4, preview = $5, received_at = NOW()
+            WHERE id = $1 AND folder = 'drafts'
+              AND (LOWER(to_email) = $6 OR LOWER(from_email) = $6)
+          RETURNING id`,
+          [id, to, subject, text, previewOf(text, ''), req.mailAccount]
+        );
+        if (rows.length) return res.json({ success: true, id: rows[0].id });
+        // It was removed or sent while being written; fall through and make a new one.
+      }
+      const { rows } = await db().query(
+        `INSERT INTO mail_messages
+           (provider_id, folder, from_name, from_email, to_email, subject, preview,
+            body_text, thread_key, is_read, received_at)
+         VALUES ($1,'drafts',$2,$3,$4,$5,$6,$7,$8,TRUE,NOW())
+         RETURNING id`,
+        [
+          `draft:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+          MAIL_FROM.replace(/\s*<[^>]*>\s*$/, '').trim() || 'Nal\u00e8a XoXo',
+          req.mailAccount,
+          to,
+          subject,
+          previewOf(text, ''),
+          text,
+          threadKeyFor(subject, req.mailAccount)
+        ]
+      );
+      return res.json({ success: true, id: rows[0].id });
+    } catch (err) {
+      console.error('mail: draft failed \u2014', err.message);
+      return res.status(500).json({ error: 'Could not save the draft' });
+    }
+  });
+
   // ===== SEND =====
   app.post('/mail/send', async (req, res) => {
     noStore(res);
@@ -526,6 +575,19 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           threadKey
         ]
       );
+
+      // If this started life as a draft, it is a real message now.
+      const draftId = parseInt(req.body && req.body.draft_id, 10);
+      if (Number.isInteger(draftId)) {
+        await db()
+          .query(
+            `DELETE FROM mail_messages
+              WHERE id = $1 AND folder = 'drafts'
+                AND (LOWER(to_email) = $2 OR LOWER(from_email) = $2)`,
+            [draftId, req.mailAccount]
+          )
+          .catch(function (e) { console.error('mail: draft cleanup failed —', e.message); });
+      }
 
       return res.json({ success: true, id: sent.id || null });
     } catch (err) {
