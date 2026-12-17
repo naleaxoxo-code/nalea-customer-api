@@ -159,6 +159,10 @@ async function ensureStaffSchema(pool) {
       last_seen_at TIMESTAMPTZ,
       created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    -- Added after the fact, so done one at a time rather than in the CREATE.
+    ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS role       TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS department TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS location   TEXT NOT NULL DEFAULT '';
     CREATE TABLE IF NOT EXISTS mail_staff_session (
       token_hash TEXT PRIMARY KEY,
       staff_id   BIGINT NOT NULL REFERENCES mail_staff(id) ON DELETE CASCADE,
@@ -298,6 +302,9 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     try {
       const people = await db().query(
         `SELECT s.id, s.name, s.address, s.is_active, s.enrolled_at, s.last_seen_at,
+                s.role, s.department, s.location,
+                COALESCE(box.total, 0)::int  AS mail_total,
+                COALESCE(box.unread, 0)::int AS mail_unread,
                 COALESCE(today.minutes, 0)::int  AS today_minutes,
                 COALESCE(span.minutes, 0)::int   AS span_minutes,
                 COALESCE(all_time.minutes, 0)::int AS total_minutes
@@ -312,6 +319,14 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
                   SELECT SUM(minutes) AS minutes FROM mail_staff_activity a
                    WHERE a.staff_id = s.id
                 ) all_time ON TRUE
+           LEFT JOIN LATERAL (
+                  -- There is no task list, so what is actually waiting for
+                  -- someone is the post addressed to them.
+                  SELECT COUNT(*) AS total,
+                         COUNT(*) FILTER (WHERE NOT m.is_read) AS unread
+                    FROM mail_messages m
+                   WHERE LOWER(m.to_email) = s.address AND m.folder = 'inbox'
+                ) box ON TRUE
           ORDER BY s.created_at ASC`,
         [days]
       );
@@ -353,22 +368,51 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     noStore(res);
     if (!ownerOnly(req, res)) return;
     const name = String((req.body && req.body.name) || '').trim().slice(0, 80);
+    const role = String((req.body && req.body.role) || '').trim().slice(0, 60);
+    const department = String((req.body && req.body.department) || '').trim().slice(0, 60);
+    const location = String((req.body && req.body.location) || '').trim().slice(0, 60);
     const address = String((req.body && req.body.address) || '').trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address)) return bad(res, 400, 'That is not an email address');
 
     try {
       const { rows } = await db().query(
-        `INSERT INTO mail_staff (address, name, totp_secret)
-         VALUES ($1, $2, $3)
+        `INSERT INTO mail_staff (address, name, totp_secret, role, department, location)
+         VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (address) DO NOTHING
          RETURNING id, address, name, totp_secret`,
-        [address, name, newSecret()]
+        [address, name, newSecret(), role, department, location]
       );
       if (!rows.length) return bad(res, 409, 'Someone already has that address');
       return res.json({ success: true, staff: { id: rows[0].id, address, name }, ...(await enrolment(rows[0])) });
     } catch (err) {
       console.error('staff: add failed —', err.message);
       return bad(res, 500, 'Could not add that person');
+    }
+  });
+
+  // ----- owner: change who someone is -----
+  app.post('/staff/:id/details', async (req, res) => {
+    noStore(res);
+    if (!ownerOnly(req, res)) return;
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return bad(res, 400, 'Bad id');
+    const body = req.body || {};
+    const sets = [], params = [id];
+    for (const field of ['name', 'role', 'department', 'location']) {
+      if (typeof body[field] !== 'string') continue;
+      params.push(body[field].trim().slice(0, 80));
+      sets.push(`${field} = $${params.length}`);
+    }
+    if (!sets.length) return bad(res, 400, 'Nothing to change');
+    try {
+      const { rowCount } = await db().query(
+        `UPDATE mail_staff SET ${sets.join(', ')} WHERE id = $1`, params
+      );
+      if (!rowCount) return bad(res, 404, 'Not found');
+      return res.json({ success: true });
+    } catch (err) {
+      console.error('staff: details failed \u2014', err.message);
+      return bad(res, 500, 'Could not save that');
     }
   });
 
