@@ -24,6 +24,15 @@ const RESEND_API = process.env.RESEND_API_BASE || 'https://api.resend.com';
 // more than the files themselves, so the outgoing total is held well under.
 const MAX_FILE_BYTES = Number(process.env.MAIL_MAX_FILE_BYTES || 25 * 1024 * 1024);
 const MAX_SEND_BYTES = Number(process.env.MAIL_MAX_SEND_BYTES || 25 * 1024 * 1024);
+/* The only kinds that may be drawn in the page rather than downloaded.
+   Deliberately short, and deliberately without SVG, which is a picture that
+   can carry a script. */
+const SHOWABLE = new Set([
+  'image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp', 'image/avif',
+  'video/mp4', 'video/webm', 'video/quicktime',
+  'audio/mpeg', 'audio/mp4', 'audio/ogg', 'audio/wav'
+]);
+
 // A file still waiting to be sent is rubbish after a day.
 const PENDING_HOURS = 24;
 
@@ -148,6 +157,7 @@ async function listFor(pool, messageIds) {
       ORDER BY id`,
     [messageIds]
   );
+  for (const row of rows) row.showable = SHOWABLE.has(row.content_type) && !row.skipped;
   return rows;
 }
 
@@ -247,10 +257,14 @@ function mountAttachments({ app, guard, noStore, db }) {
       }
       res.setHeader('Content-Type', row.content_type);
       res.setHeader('Content-Length', row.data.length);
-      // Everything is offered as a download rather than opened in place: a
-      // file from a stranger should never run inside her own site.
+      /* A picture is shown in the inbox, so it may be drawn in place. Nothing
+         else may: a file from a stranger is offered as a download and never
+         opened inside her own site. SVG is a picture that can carry code, so
+         it is not on the list. */
+      const canShow = SHOWABLE.has(row.content_type);
       res.setHeader('Content-Disposition',
-        `attachment; filename*=UTF-8''${encodeURIComponent(row.filename)}`);
+        `${req.query.inline === '1' && canShow ? 'inline' : 'attachment'}; ` +
+        `filename*=UTF-8''${encodeURIComponent(row.filename)}`);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       return res.end(row.data);
     } catch (err) {
