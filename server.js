@@ -9,8 +9,14 @@ const sharp    = require('sharp');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 const app = express();
-app.use(express.json({ limit: '5mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
-app.use(express.urlencoded({ extended: true }));
+/* An attachment is sent as the file itself, whatever kind of file it is, and
+   is read by its own handler. A .json document would otherwise be swallowed
+   here and arrive as settings rather than as a file. */
+const jsonBody = express.json({ limit: '5mb', verify: (req, res, buf) => { req.rawBody = buf; } });
+const formBody = express.urlencoded({ extended: true });
+const isUpload = req => req.method === 'POST' && req.path === '/mail/attachments';
+app.use((req, res, next) => (isUpload(req) ? next() : jsonBody(req, res, next)));
+app.use((req, res, next) => (isUpload(req) ? next() : formBody(req, res, next)));
 
 const SHOPIFY_STORE         = process.env.SHOPIFY_STORE;
 const SHOPIFY_ADMIN_TOKEN   = process.env.SHOPIFY_ADMIN_TOKEN;
