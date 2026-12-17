@@ -37,6 +37,34 @@ const RESEND_API = process.env.RESEND_API_BASE || 'https://api.resend.com';
 // before addresses were per-person: those ids share MAIL_FROM's address.
 const MAIL_FROM = process.env.MAIL_FROM || 'Nalèa XoXo <mphosauli@naleaxoxo.com>';
 
+/* Our composer is the only thing that produces this HTML, but it still comes
+   in over the wire, so it is reduced to a small set of tags that carry
+   formatting and nothing that can carry behaviour. Anything else is dropped
+   rather than escaped: a stray <script> in an outgoing email is nobody's
+   idea of formatting. */
+const SAFE_TAGS = new Set(['b', 'strong', 'i', 'em', 'u', 's', 'strike', 'br', 'p', 'div',
+  'ul', 'ol', 'li', 'blockquote', 'span']);
+
+function safeHtml(raw) {
+  if (!raw) return '';
+  let out = String(raw).slice(0, 200000);
+  // Whole elements that must never survive, contents and all.
+  out = out.replace(/<(script|style|iframe|object|embed|link|meta)\b[\s\S]*?<\/\1\s*>/gi, '');
+  out = out.replace(/<(script|style|iframe|object|embed|link|meta)\b[^>]*>/gi, '');
+  out = out.replace(/<!--[\s\S]*?-->/g, '');
+  // Then every remaining tag, keeping only the ones on the list and only
+  // text-align on them; no href, no src, no on-anything.
+  out = out.replace(/<\/?([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>/g, (whole, tag, attrs) => {
+    const name = tag.toLowerCase();
+    if (!SAFE_TAGS.has(name)) return '';
+    if (whole[1] === '/') return '</' + name + '>';
+    const align = /(?:^|[\s;"'])text-align\s*:\s*(left|right|center|justify)/i.exec(attrs || '');
+    const style = align ? ' style="text-align:' + align[1].toLowerCase() + '"' : '';
+    return '<' + name + style + (name === 'br' ? ' /' : '') + '>';
+  });
+  return out.trim();
+}
+
 function bareAddress(value) {
   const m = String(value || '').match(/<([^>]+)>/);
   return (m ? m[1] : String(value || '')).trim().toLowerCase();
@@ -529,6 +557,10 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     const to = String((req.body && req.body.to) || '').trim();
     const subject = String((req.body && req.body.subject) || '').trim();
     const text = String((req.body && req.body.text) || '').trim();
+    // A formatted message arrives as both: the HTML for mail readers that want
+    // it, and the plain text for those that do not. Only the HTML is trusted
+    // to our own composer, so it is cleaned before it goes anywhere.
+    const html = safeHtml(String((req.body && req.body.html) || ''));
     const replyTo = parseInt(req.body && req.body.in_reply_to, 10);
 
     if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to)) return res.status(400).json({ error: 'Bad recipient' });
@@ -543,7 +575,10 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       const r = await fetch(`${RESEND_API}/emails`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${RESEND_API_KEY}` },
-        body: JSON.stringify({ from: fromLine, to: [to], subject: subject || '(no subject)', text })
+        body: JSON.stringify(Object.assign(
+          { from: fromLine, to: [to], subject: subject || '(no subject)', text },
+          html ? { html } : {}
+        ))
       });
       const sent = await r.json().catch(() => ({}));
       if (!r.ok) {
@@ -561,8 +596,8 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       await db().query(
         `INSERT INTO mail_messages
            (provider_id, folder, from_name, from_email, to_email, subject, preview,
-            body_text, thread_key, is_read, received_at)
-         VALUES ($1,'sent',$2,$3,$4,$5,$6,$7,$8,TRUE,NOW())
+            body_text, body_html, thread_key, is_read, received_at)
+         VALUES ($1,'sent',$2,$3,$4,$5,$6,$7,$8,$9,TRUE,NOW())
          ON CONFLICT (provider_id) DO NOTHING`,
         [
           sent.id ? `sent:${sent.id}` : `sent:${Date.now()}`,
@@ -572,6 +607,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
           subject,
           previewOf(text, ''),
           text,
+          html || null,
           threadKey
         ]
       );
