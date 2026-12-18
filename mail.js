@@ -16,7 +16,7 @@
 
 const crypto = require('crypto');
 const { Pool } = require('pg');
-const { mountStaff, ensureStaffSchema, staffForRequest } = require('./staff');
+const { mountStaff, ensureStaffSchema, staffForRequest, isOwner } = require('./staff');
 const attach = require('./attachments');
 
 const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
@@ -246,10 +246,91 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       res.status(403).json({ error: 'Forbidden' });
       return false;
     }
+    /* The owner may stand in any of the work mailboxes. They are the
+       business's own addresses — returns@, finance@, hello@ — not anyone's
+       private post, and she is the one they belong to. Only she may do this,
+       and only for an address that is actually one of hers. Anyone else
+       asking is simply told there is no such mailbox. */
+    const askedFor = bareAddress(String((req.query && req.query.as) || ''));
+    if (askedFor && askedFor !== account) {
+      if (!isOwner(req) || !(await worksHere(askedFor))) {
+        res.status(404).json({ error: 'No such mailbox' });
+        return false;
+      }
+      account = askedFor;
+      req.standingIn = true;
+    }
+
     // Everything downstream works from this, never from the request.
     req.mailAccount = account;
     return true;
   }
+
+  // Is this one of the business's own addresses?
+  async function worksHere(address) {
+    for (const a of MAIL_ACCOUNTS.values()) if (a === address) return true;
+    try {
+      const { rows } = await db().query(
+        `SELECT 1 FROM mail_staff WHERE address = $1 LIMIT 1`, [address]
+      );
+      return rows.length > 0;
+    } catch (err) {
+      console.error('mail: mailbox check failed \u2014', err.message);
+      return false;
+    }
+  }
+
+  /* ===== THE MAILBOXES SHE CAN STAND IN =====
+     The owner is handed every work address with what is waiting in each, so
+     she can move between them from the sidebar. An employee is handed their
+     own and nothing else: the list itself would otherwise say who exists. */
+  app.get('/mail/accounts', async (req, res) => {
+    noStore(res);
+    if (!(await guard(req, res))) return;
+
+    const mine = bareAddress(accountFor(req) || req.mailAccount);
+    if (!isOwner(req)) {
+      return res.json({
+        success: true,
+        current: req.mailAccount,
+        can_switch: false,
+        accounts: [{ address: req.mailAccount, name: '', owner: false }]
+      });
+    }
+
+    try {
+      const staff = await db().query(
+        `SELECT address, name, is_active FROM mail_staff ORDER BY created_at ASC`
+      );
+      const seen = new Set();
+      const list = [];
+      const add = (address, name, owner, off) => {
+        const a = bareAddress(address);
+        if (!a || seen.has(a)) return;
+        seen.add(a);
+        list.push({ address: a, name: name || '', owner: !!owner, switched_off: !!off });
+      };
+      add(mine, 'You', true, false);
+      for (const a of MAIL_ACCOUNTS.values()) add(a, '', true, false);
+      for (const r of staff.rows) add(r.address, r.name, false, !r.is_active);
+
+      // What is waiting in each, so the list says where to look first.
+      const counts = await db().query(
+        `SELECT LOWER(to_email) AS address, COUNT(*) FILTER (WHERE NOT is_read)::int AS unread
+           FROM mail_messages
+          WHERE folder = 'inbox' AND LOWER(to_email) = ANY($1::text[])
+          GROUP BY LOWER(to_email)`,
+        [list.map(x => x.address)]
+      );
+      const unread = new Map(counts.rows.map(r => [r.address, r.unread]));
+      for (const x of list) x.unread = unread.get(x.address) || 0;
+
+      return res.json({ success: true, current: req.mailAccount, can_switch: true, accounts: list });
+    } catch (err) {
+      console.error('mail: accounts failed \u2014', err.message);
+      return res.status(500).json({ error: 'Could not list the mailboxes' });
+    }
+  });
 
   // ===== INBOUND WEBHOOK =====
   app.post('/webhooks/resend-inbound', async (req, res) => {
