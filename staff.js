@@ -568,7 +568,29 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     if (!verifyProxySignature(req.query)) return bad(res, 401, 'Unauthorized');
     const person = await staffForRequest(db(), req);
     if (!person) return bad(res, 401, 'Not signed in');
-    return res.json({ success: true, staff: { address: person.address, name: person.name } });
+    /* Their own standing, handed back with the heartbeat, so the inbox can
+       show them the same dot their team sees rather than guessing at it. */
+    let presence = 'online';
+    if (String(req.query.active || '') === '0') {
+      // The tab says nothing has happened, so the clock is what decides.
+      try {
+        const { rows } = await db().query(
+          `SELECT last_active_at FROM mail_staff WHERE id = $1`, [person.id]
+        );
+        const did = rows[0] && rows[0].last_active_at
+          ? Date.now() - new Date(rows[0].last_active_at).getTime()
+          : Infinity;
+        const awayAfter = Number(process.env.MAIL_STAFF_AWAY_MIN || 5);
+        presence = did < awayAfter * 60000 ? 'online' : 'away';
+      } catch (err) {
+        // Their standing is a nicety; not knowing it must not sign them out.
+      }
+    }
+    return res.json({
+      success: true,
+      presence,
+      staff: { address: person.address, name: person.name }
+    });
   });
 
   // ----- staff: sign out -----
