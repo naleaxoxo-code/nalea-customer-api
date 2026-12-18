@@ -163,6 +163,7 @@ async function ensureStaffSchema(pool) {
     ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS role       TEXT NOT NULL DEFAULT '';
     ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS department TEXT NOT NULL DEFAULT '';
     ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS location   TEXT NOT NULL DEFAULT '';
+    ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
     CREATE TABLE IF NOT EXISTS mail_staff_session (
       token_hash TEXT PRIMARY KEY,
       staff_id   BIGINT NOT NULL REFERENCES mail_staff(id) ON DELETE CASCADE,
@@ -213,7 +214,11 @@ async function staffForRequest(pool, req) {
       [hashToken(token)]
     );
     if (!rows.length) return null;
-    noteSeen(pool, rows[0].id).catch(() => {});
+    /* Two clocks, not one. last_seen_at says the inbox is open in front of
+       them; last_active_at says they are actually doing something in it. A
+       heartbeat from an idle tab says so by sending active=0, and everything
+       else anyone does counts as doing something. */
+    noteSeen(pool, rows[0].id, String(req.query.active || '') !== '0').catch(() => {});
     return rows[0];
   } catch (err) {
     console.error('staff: lookup failed —', err.message);
@@ -230,10 +235,15 @@ async function staffForRequest(pool, req) {
    it were. */
 const ACTIVE_GAP_MIN = Number(process.env.MAIL_STAFF_ACTIVE_GAP_MIN || 10);
 
-async function noteSeen(pool, id) {
+async function noteSeen(pool, id, active) {
   const { rows } = await pool.query(`SELECT last_seen_at FROM mail_staff WHERE id = $1`, [id]);
   const prev = rows[0] && rows[0].last_seen_at;
-  await pool.query(`UPDATE mail_staff SET last_seen_at = NOW() WHERE id = $1`, [id]);
+  await pool.query(
+    active
+      ? `UPDATE mail_staff SET last_seen_at = NOW(), last_active_at = NOW() WHERE id = $1`
+      : `UPDATE mail_staff SET last_seen_at = NOW() WHERE id = $1`,
+    [id]
+  );
   if (!prev) return;
   const minutes = Math.round((Date.now() - new Date(prev).getTime()) / 60000);
   if (minutes < 1 || minutes > ACTIVE_GAP_MIN) return;
@@ -301,7 +311,7 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     const days = Math.min(Math.max(parseInt(req.query.days, 10) || 14, 1), 60);
     try {
       const people = await db().query(
-        `SELECT s.id, s.name, s.address, s.is_active, s.enrolled_at, s.last_seen_at,
+        `SELECT s.id, s.name, s.address, s.is_active, s.enrolled_at, s.last_seen_at, s.last_active_at,
                 s.role, s.department, s.location,
                 COALESCE(box.total, 0)::int  AS mail_total,
                 COALESCE(box.unread, 0)::int AS mail_unread,
@@ -342,18 +352,25 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
       );
 
       const onlineFor = Number(process.env.MAIL_STAFF_ONLINE_MIN || 5);
+      // Quiet for this long with the inbox still open means away, not gone.
+      const awayAfter = Number(process.env.MAIL_STAFF_AWAY_MIN || 5);
       const now = Date.now();
-      const staff = people.rows.map(r => ({
-        ...r,
-        online: Boolean(
-          r.is_active && r.last_seen_at && now - new Date(r.last_seen_at).getTime() < onlineFor * 60000
-        )
-      }));
+      const staff = people.rows.map(r => {
+        const seen = r.last_seen_at ? now - new Date(r.last_seen_at).getTime() : Infinity;
+        const did = r.last_active_at ? now - new Date(r.last_active_at).getTime() : Infinity;
+        const here = Boolean(r.is_active && seen < onlineFor * 60000);
+        return {
+          ...r,
+          online: here,
+          presence: !here ? 'offline' : (did < awayAfter * 60000 ? 'online' : 'away')
+        };
+      });
 
       return res.json({
         success: true,
         days,
         online_within_minutes: onlineFor,
+        away_after_minutes: awayAfter,
         staff,
         series: series.rows
       });
@@ -526,7 +543,7 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
         [hashToken(token), person.id, expires]
       );
       await db().query(
-        `UPDATE mail_staff SET enrolled_at = COALESCE(enrolled_at, NOW()), last_seen_at = NOW() WHERE id = $1`,
+        `UPDATE mail_staff SET enrolled_at = COALESCE(enrolled_at, NOW()), last_seen_at = NOW(), last_active_at = NOW() WHERE id = $1`,
         [person.id]
       );
       // Housekeeping, cheap and quiet.
@@ -551,7 +568,29 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     if (!verifyProxySignature(req.query)) return bad(res, 401, 'Unauthorized');
     const person = await staffForRequest(db(), req);
     if (!person) return bad(res, 401, 'Not signed in');
-    return res.json({ success: true, staff: { address: person.address, name: person.name } });
+    /* Their own standing, handed back with the heartbeat, so the inbox can
+       show them the same dot their team sees rather than guessing at it. */
+    let presence = 'online';
+    if (String(req.query.active || '') === '0') {
+      // The tab says nothing has happened, so the clock is what decides.
+      try {
+        const { rows } = await db().query(
+          `SELECT last_active_at FROM mail_staff WHERE id = $1`, [person.id]
+        );
+        const did = rows[0] && rows[0].last_active_at
+          ? Date.now() - new Date(rows[0].last_active_at).getTime()
+          : Infinity;
+        const awayAfter = Number(process.env.MAIL_STAFF_AWAY_MIN || 5);
+        presence = did < awayAfter * 60000 ? 'online' : 'away';
+      } catch (err) {
+        // Their standing is a nicety; not knowing it must not sign them out.
+      }
+    }
+    return res.json({
+      success: true,
+      presence,
+      staff: { address: person.address, name: person.name }
+    });
   });
 
   // ----- staff: sign out -----
