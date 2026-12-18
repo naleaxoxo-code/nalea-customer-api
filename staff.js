@@ -164,6 +164,7 @@ async function ensureStaffSchema(pool) {
     ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS department TEXT NOT NULL DEFAULT '';
     ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS location   TEXT NOT NULL DEFAULT '';
     ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ;
+    ALTER TABLE mail_staff ADD COLUMN IF NOT EXISTS menus TEXT NOT NULL DEFAULT 'inbox';
     CREATE TABLE IF NOT EXISTS mail_staff_session (
       token_hash TEXT PRIMARY KEY,
       staff_id   BIGINT NOT NULL REFERENCES mail_staff(id) ON DELETE CASCADE,
@@ -207,7 +208,7 @@ async function staffForRequest(pool, req) {
   if (!pool || !token || token.length < 20) return null;
   try {
     const { rows } = await pool.query(
-      `SELECT s.id, s.address, s.name
+      `SELECT s.id, s.address, s.name, s.menus
          FROM mail_staff_session ss
          JOIN mail_staff s ON s.id = ss.staff_id
         WHERE ss.token_hash = $1 AND ss.expires_at > NOW() AND s.is_active`,
@@ -288,16 +289,35 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     return { otpauth, secret: row.totp_secret, qr_svg: qr };
   }
 
+  /* Which rooms of the space a person is let into. The owner ticks these on
+     the Team page; everyone keeps their inbox, because that is the address
+     they were given. */
+  const ROOMS = ['dashboard', 'tasks', 'inbox', 'calendar', 'analytics', 'team', 'subs', 'settings', 'help'];
+  function cleanMenus(value) {
+    const asked = Array.isArray(value)
+      ? value
+      : String(value == null ? '' : value).split(',');
+    const kept = ROOMS.filter(room => asked.some(a => String(a).trim() === room));
+    if (!kept.includes('inbox')) kept.unshift('inbox');
+    return kept.join(',');
+  }
+  function menusOf(row) {
+    return cleanMenus(row && row.menus).split(',');
+  }
+
   // ----- owner: list -----
   app.get('/staff', async (req, res) => {
     noStore(res);
     if (!ownerOnly(req, res)) return;
     try {
       const { rows } = await db().query(
-        `SELECT id, address, name, is_active, enrolled_at, last_seen_at, created_at
+        `SELECT id, address, name, is_active, enrolled_at, last_seen_at, created_at, menus
            FROM mail_staff ORDER BY created_at ASC`
       );
-      return res.json({ success: true, staff: rows });
+      return res.json({
+        success: true,
+        staff: rows.map(r => Object.assign({}, r, { menus: menusOf(r) }))
+      });
     } catch (err) {
       console.error('staff: list failed —', err.message);
       return bad(res, 500, 'Could not load the staff list');
@@ -312,7 +332,7 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     try {
       const people = await db().query(
         `SELECT s.id, s.name, s.address, s.is_active, s.enrolled_at, s.last_seen_at, s.last_active_at,
-                s.role, s.department, s.location,
+                s.role, s.department, s.location, s.menus,
                 COALESCE(box.total, 0)::int  AS mail_total,
                 COALESCE(box.unread, 0)::int AS mail_unread,
                 COALESCE(today.minutes, 0)::int  AS today_minutes,
@@ -361,6 +381,7 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
         const here = Boolean(r.is_active && seen < onlineFor * 60000);
         return {
           ...r,
+          menus: menusOf(r),
           online: here,
           presence: !here ? 'offline' : (did < awayAfter * 60000 ? 'online' : 'away')
         };
@@ -429,6 +450,29 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
       return res.json({ success: true });
     } catch (err) {
       console.error('staff: details failed \u2014', err.message);
+      return bad(res, 500, 'Could not save that');
+    }
+  });
+
+  // ----- owner: which rooms this person is let into -----
+  app.post('/staff/:id/menus', async (req, res) => {
+    noStore(res);
+    if (!ownerOnly(req, res)) return;
+    const id = parseInt(req.params.id, 10);
+    if (!Number.isInteger(id)) return bad(res, 400, 'Bad id');
+    const body = req.body || {};
+    if (!Array.isArray(body.menus) && typeof body.menus !== 'string') {
+      return bad(res, 400, 'Nothing to change');
+    }
+    const menus = cleanMenus(body.menus);
+    try {
+      const { rowCount } = await db().query(
+        `UPDATE mail_staff SET menus = $2 WHERE id = $1`, [id, menus]
+      );
+      if (!rowCount) return bad(res, 404, 'Not found');
+      return res.json({ success: true, menus: menus.split(',') });
+    } catch (err) {
+      console.error('staff: menus failed \u2014', err.message);
       return bad(res, 500, 'Could not save that');
     }
   });
@@ -589,7 +633,7 @@ function mountStaff({ app, verifyProxySignature, noStore, db }) {
     return res.json({
       success: true,
       presence,
-      staff: { address: person.address, name: person.name }
+      staff: { address: person.address, name: person.name, menus: menusOf(person) }
     });
   });
 
