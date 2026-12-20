@@ -2460,6 +2460,12 @@ async function sendReviewRequestEmail(toEmail, firstName, lineItems) {
 const { mountMail } = require('./mail');
 mountMail({ app, verifyProxySignature, noStore });
 
+// ===== SIGN UP =====
+// The glass sign-in card: making an account, the emailed code, and the
+// address lookup that feeds it.
+const { mountSignup } = require('./signup');
+mountSignup({ app, verifyProxySignature, noStore });
+
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`Nalea API listening on port ${PORT}`);
