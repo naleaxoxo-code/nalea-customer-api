@@ -230,6 +230,64 @@ function mountSignup({ app, verifyProxySignature, noStore }) {
       return res.status(500).json({ error: "We couldn't find your street from here. Please type it in." });
     }
   });
+
+  // ---- Keep a logo or photo on the shopper's profile ----
+  // They tick "save this in my profile" on the artwork sheet. The file is
+  // already uploaded and living on a Shopify URL by then, so all this does is
+  // remember the address against whoever is signed in, newest first, capped so
+  // one enthusiastic customer cannot grow the field without end.
+  const SAVED_ART_KEY = 'custom.saved_artwork';
+  const SAVED_ART_MAX = 25;
+
+  app.post('/auth/art', async (req, res) => {
+    if (noStore) noStore(res);
+    if (!verifyProxySignature(req.query)) return res.status(401).json({ error: 'Unauthorized' });
+
+    const customerId = clean(req.query.logged_in_customer_id, 30).replace(/\D/g, '');
+    if (!customerId) return res.status(401).json({ error: 'Please sign in first.', signedOut: true });
+
+    const url = clean((req.body || {}).url, 500);
+    if (!/^https:\/\/[^\s"'<>]+$/i.test(url)) {
+      return res.status(400).json({ error: 'That artwork address does not look right.' });
+    }
+
+    const [namespace, key] = SAVED_ART_KEY.split('.');
+    try {
+      const read = await fetch(
+        `${API}/customers/${customerId}/metafields.json?namespace=${namespace}&key=${key}`,
+        { headers: ADMIN_HEADERS }
+      );
+      const found = read.ok ? await read.json() : { metafields: [] };
+      const existing = (found.metafields || [])[0];
+
+      let list = [];
+      if (existing && existing.value) {
+        try { list = JSON.parse(existing.value); } catch (e) { list = []; }
+      }
+      if (!Array.isArray(list)) list = [];
+      list = [url].concat(list.filter(u => u !== url)).slice(0, SAVED_ART_MAX);
+
+      const write = await fetch(`${API}/customers/${customerId}/metafields.json`, {
+        method: 'POST',
+        headers: ADMIN_HEADERS,
+        body: JSON.stringify({
+          metafield: {
+            namespace, key,
+            type: 'list.url',
+            value: JSON.stringify(list)
+          }
+        })
+      });
+      if (!write.ok) {
+        console.error('art: save failed', write.status, await write.text());
+        return res.status(502).json({ error: "We couldn't save that to your profile." });
+      }
+      return res.json({ success: true, saved: list.length });
+    } catch (err) {
+      console.error('art: save exception', err.message);
+      return res.status(500).json({ error: "We couldn't save that to your profile." });
+    }
+  });
 }
 
 // Google's pieces, rearranged into the shape Shopify wants an address in.
