@@ -545,6 +545,66 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     }
   });
 
+  /* ===== EMAIL HISTORY, DAY BY DAY (for the chart on the dashboard) =====
+     Every day in the window is returned, including the quiet ones: a chart
+     that silently skips empty days tells a flattering lie about how busy
+     the shop is. Days are South African days. */
+  app.get('/mail/history', async (req, res) => {
+    noStore(res);
+    if (!(await guard(req, res))) return;
+    var days = parseInt(req.query.days, 10);
+    if (!(days > 0)) days = 90;
+    if (days > 180) days = 180;
+    try {
+      const ZA = "AT TIME ZONE 'Africa/Johannesburg'";
+      const { rows } = await db().query(
+        `WITH d AS (
+           SELECT generate_series(
+             (now() ${ZA})::date - ($2::int - 1),
+             (now() ${ZA})::date,
+             '1 day'::interval
+           )::date AS day
+         ),
+         m AS (
+           SELECT (received_at ${ZA})::date AS day,
+                  folder, is_read, is_starred, has_attachments
+             FROM mail_messages
+            WHERE LOWER(to_email) = ANY($1::text[])
+               OR LOWER(from_email) = ANY($1::text[])
+         )
+         SELECT d.day,
+           COUNT(*) FILTER (WHERE m.folder NOT IN ('sent', 'drafts'))::int AS received,
+           COUNT(*) FILTER (WHERE m.folder = 'sent')::int AS sent,
+           COUNT(*) FILTER (WHERE m.folder = 'drafts')::int AS drafts,
+           COUNT(*) FILTER (WHERE m.is_starred)::int AS starred,
+           COUNT(*) FILTER (WHERE m.has_attachments)::int AS attachments,
+           COUNT(*) FILTER (WHERE m.folder NOT IN ('sent', 'drafts')
+                              AND NOT m.is_read)::int AS unread
+           FROM d LEFT JOIN m ON m.day = d.day
+          GROUP BY d.day
+          ORDER BY d.day`,
+        [await addressesFor(req), days]
+      );
+      const out = rows.map(r => {
+        const received = r.received || 0, sent = r.sent || 0;
+        return {
+          day: (r.day instanceof Date) ? r.day.toISOString().slice(0, 10) : String(r.day).slice(0, 10),
+          received: received,
+          sent: sent,
+          drafts: r.drafts || 0,
+          starred: r.starred || 0,
+          attachments: r.attachments || 0,
+          unread: r.unread || 0,
+          total: received + sent
+        };
+      });
+      return res.json({ success: true, days: out });
+    } catch (err) {
+      console.error('mail: history failed \u2014', err.message);
+      return res.status(500).json({ error: 'Could not load the history' });
+    }
+  });
+
   /* ===== STATS (for the dashboard card) =====
      What the mailbox is actually doing: how much is waiting, what landed
      today and this week, and whether this month is running ahead of last
