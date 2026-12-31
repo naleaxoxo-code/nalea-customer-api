@@ -280,6 +280,32 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     }
   }
 
+
+  /* Every work address the shop has. The owner's figures should cover the
+     whole business, not only the mailbox she happens to be standing in:
+     support@ and info@ are hers too, and a count that ignores them tells
+     her nothing. An employee's figures stay their own. */
+  async function addressesFor(req) {
+    if (!isOwner(req)) return [req.mailAccount];
+    const out = new Set();
+    const mine = bareAddress(accountFor(req) || req.mailAccount);
+    if (mine) out.add(mine);
+    if (req.mailAccount) out.add(req.mailAccount);
+    for (const a of MAIL_ACCOUNTS.values()) {
+      const b = bareAddress(a);
+      if (b) out.add(b);
+    }
+    try {
+      const { rows } = await db().query(`SELECT address FROM mail_staff`);
+      for (const r of rows) {
+        const b = bareAddress(r.address);
+        if (b) out.add(b);
+      }
+    } catch (err) {
+      console.error('mail: staff addresses skipped \u2014', err.message);
+    }
+    return Array.from(out);
+  }
   /* ===== THE MAILBOXES SHE CAN STAND IN =====
      The owner is handed every work address with what is waiting in each, so
      she can move between them from the sidebar. An employee is handed their
@@ -508,7 +534,7 @@ function mountMail({ app, verifyProxySignature, noStore }) {
            FROM mail_messages
           WHERE LOWER(to_email) = $1 OR LOWER(from_email) = $1
           GROUP BY folder`,
-        [req.mailAccount]
+        [await addressesFor(req)]
       );
       const counts = {};
       for (const r of rows) counts[r.folder] = { total: r.total, unread: r.unread };
@@ -549,9 +575,9 @@ function mountMail({ app, verifyProxySignature, noStore }) {
                   (received_at ${ZA})::date AS day,
                   folder NOT IN ('sent', 'drafts') AS inbound
              FROM mail_messages
-            WHERE LOWER(to_email) = $1 OR LOWER(from_email) = $1
+            WHERE LOWER(to_email) = ANY($1::text[]) OR LOWER(from_email) = ANY($1::text[])
          ) m, b`,
-        [req.mailAccount]
+        [await addressesFor(req)]
       );
 
       const s = rows[0] || {};
