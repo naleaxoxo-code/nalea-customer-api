@@ -489,6 +489,69 @@ function mountMail({ app, verifyProxySignature, noStore }) {
     }
   });
 
+  /* ===== STATS (for the dashboard card) =====
+     What the mailbox is actually doing: how much is waiting, what landed
+     today and this week, and whether this month is running ahead of last
+     month. The card on the dashboard rotates through these, so they are all
+     answered in one query rather than four round trips.
+
+     Dates are counted in South African time, not UTC, so "today" means the
+     day she is actually having. Sent mail and drafts are left out: this is
+     about what comes in. */
+  app.get('/mail/stats', async (req, res) => {
+    noStore(res);
+    if (!(await guard(req, res))) return;
+    try {
+      const ZA = "AT TIME ZONE 'Africa/Johannesburg'";
+      const { rows } = await db().query(
+        `WITH b AS (SELECT (now() ${ZA})::date AS today)
+         SELECT
+           COUNT(*) FILTER (WHERE folder = 'inbox' AND NOT is_read)::int AS unread,
+           COUNT(*) FILTER (WHERE inbound AND day = b.today)::int AS today,
+           COUNT(*) FILTER (WHERE inbound AND day > b.today - 7)::int AS week,
+           COUNT(*) FILTER (WHERE inbound AND date_trunc('month', day)
+                            = date_trunc('month', b.today))::int AS month,
+           COUNT(*) FILTER (WHERE inbound AND date_trunc('month', day)
+                            = date_trunc('month', b.today) - interval '1 month')::int AS prev_month,
+           COUNT(*) FILTER (WHERE inbound)::int AS total
+         FROM (
+           SELECT folder, is_read,
+                  (received_at ${ZA})::date AS day,
+                  folder NOT IN ('sent', 'drafts') AS inbound
+             FROM mail_messages
+            WHERE LOWER(to_email) = $1 OR LOWER(from_email) = $1
+         ) m, b`,
+        [req.mailAccount]
+      );
+
+      const s = rows[0] || {};
+      const month = s.month || 0;
+      const prev = s.prev_month || 0;
+      // With no previous month to compare against, a number this month is
+      // simply new rather than a rise of infinity per cent.
+      let change = null;
+      if (prev > 0) change = Math.round(((month - prev) / prev) * 100);
+      else if (month > 0) change = 100;
+
+      return res.json({
+        success: true,
+        stats: {
+          unread: s.unread || 0,
+          today: s.today || 0,
+          week: s.week || 0,
+          month: month,
+          prevMonth: prev,
+          total: s.total || 0,
+          change: change,
+          direction: change === null ? 'flat' : (change > 0 ? 'up' : (change < 0 ? 'down' : 'flat'))
+        }
+      });
+    } catch (err) {
+      console.error('mail: stats failed —', err.message);
+      return res.status(500).json({ error: 'Could not load stats' });
+    }
+  });
+
   // ===== ONE MESSAGE, WITH ITS THREAD =====
   app.get('/mail/messages/:id', async (req, res) => {
     noStore(res);
