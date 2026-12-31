@@ -314,16 +314,34 @@ function mountMail({ app, verifyProxySignature, noStore }) {
       for (const a of MAIL_ACCOUNTS.values()) add(a, '', true, false);
       for (const r of staff.rows) add(r.address, r.name, false, !r.is_active);
 
-      // What is waiting in each, so the list says where to look first.
+      /* What each mailbox is doing, so the list can say where to look first
+         and show its own month at a glance: what is waiting unread, how much
+         arrived this month, and when the last one landed. The last arrival is
+         what lets the busiest mailbox rise to the top of the list, which is
+         the whole point of the list when she has just signed in. */
       const counts = await db().query(
-        `SELECT LOWER(to_email) AS address, COUNT(*) FILTER (WHERE NOT is_read)::int AS unread
+        `SELECT LOWER(to_email) AS address,
+                COUNT(*) FILTER (WHERE folder = 'inbox' AND NOT is_read)::int AS unread,
+                COUNT(*) FILTER (WHERE folder NOT IN ('sent', 'drafts')
+                  AND date_trunc('month', received_at AT TIME ZONE 'Africa/Johannesburg')
+                    = date_trunc('month', now() AT TIME ZONE 'Africa/Johannesburg'))::int AS month,
+                COUNT(*) FILTER (WHERE folder NOT IN ('sent', 'drafts')
+                  AND (received_at AT TIME ZONE 'Africa/Johannesburg')::date
+                    = (now() AT TIME ZONE 'Africa/Johannesburg')::date)::int AS today,
+                MAX(received_at) FILTER (WHERE folder NOT IN ('sent', 'drafts')) AS last_at
            FROM mail_messages
-          WHERE folder = 'inbox' AND LOWER(to_email) = ANY($1::text[])
+          WHERE LOWER(to_email) = ANY($1::text[])
           GROUP BY LOWER(to_email)`,
         [list.map(x => x.address)]
       );
-      const unread = new Map(counts.rows.map(r => [r.address, r.unread]));
-      for (const x of list) x.unread = unread.get(x.address) || 0;
+      const by = new Map(counts.rows.map(r => [r.address, r]));
+      for (const x of list) {
+        const r = by.get(x.address) || {};
+        x.unread = r.unread || 0;
+        x.month = r.month || 0;
+        x.today = r.today || 0;
+        x.last_at = r.last_at || null;
+      }
 
       return res.json({ success: true, current: req.mailAccount, can_switch: true, accounts: list });
     } catch (err) {
